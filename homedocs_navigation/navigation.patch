@@ -252,6 +252,23 @@ index 69fa644..dd4c8ff 100644
  
  	const dragData = (): DragData => ({ type: 'tree-node', path: node.path, name: node.name, parent });
  
+diff --git a/packages/web/src/lib/markdown.ts b/packages/web/src/lib/markdown.ts
+index e626f61..e5ece77 100644
+--- a/packages/web/src/lib/markdown.ts
++++ b/packages/web/src/lib/markdown.ts
+@@ -79,6 +79,12 @@ const rehypeHomedocsLinks = ({ docPath, isDoc, shareToken }: LinkOptions) => {
+ 						node.properties = {};
+ 						return;
+ 					}
++					if (!doc && href.startsWith('/') && looksLikeDoc(resolved) && !/\.md$/i.test(resolved)) {
++						// a page of Home Assistant itself, e.g. /config/devices/dashboard
++						node.properties.target = '_blank';
++						node.properties.rel = ['noopener'];
++						return;
++					}
+ 					if (doc) {
+ 						node.properties.href = toDocHref(doc);
+ 						if (suffix.startsWith('#')) node.properties.dataAnchor = safeDecode(suffix.slice(1));
 diff --git a/packages/web/src/lib/paths.ts b/packages/web/src/lib/paths.ts
 index 12aa449..6bf1cef 100644
 --- a/packages/web/src/lib/paths.ts
