@@ -1,0 +1,406 @@
+diff --git a/packages/server/src/docs.ts b/packages/server/src/docs.ts
+index 5be643a..0e56d63 100644
+--- a/packages/server/src/docs.ts
++++ b/packages/server/src/docs.ts
+@@ -27,6 +27,7 @@ export const readDoc = async (path: string): Promise<DocResponse> => {
+ 		path,
+ 		content,
+ 		hash: hashContent(content),
++		modifiedAt: file.lastModified,
+ 		title: frontMatterTitle(content) ?? basename(path).replace(/\.md$/i, ''),
+ 	}
+ }
+diff --git a/packages/server/src/setup.ts b/packages/server/src/setup.ts
+index 0fc837e..cb1f9ac 100644
+--- a/packages/server/src/setup.ts
++++ b/packages/server/src/setup.ts
+@@ -55,7 +55,7 @@ export const initDocs = async (): Promise<InitResult> => {
+ 
+ 	const legacy = await listEntries(config.legacyDocsRoot)
+ 	if (legacy?.length) {
+-		await cp(config.legacyDocsRoot, config.docsRoot, { recursive: true })
++		await cp(config.legacyDocsRoot, config.docsRoot, { recursive: true, preserveTimestamps: true })
+ 		await updateState({ initializedAt: new Date().toISOString(), migratedFrom: config.legacyDocsRoot })
+ 		console.info(`Copied docs from ${config.legacyDocsRoot} to ${config.docsRoot}`)
+ 		return 'migrated'
+diff --git a/packages/server/src/share-server.ts b/packages/server/src/share-server.ts
+index fa31ed1..8d5a2dd 100644
+--- a/packages/server/src/share-server.ts
++++ b/packages/server/src/share-server.ts
+@@ -108,7 +108,7 @@ export const createShareServer = ({ port }: { port: number }) =>
+ 			'/api/share/:token/doc': handle(async (req: BunRequest<'/api/share/:token/doc'>) => {
+ 				const row = resolveShare(req.params.token)
+ 				const doc = await readSharedDoc(row.path, new URL(req.url).searchParams.get('path'))
+-				const response: SharedDocResponse = { path: doc.path, title: doc.title, content: doc.content }
++				const response: SharedDocResponse = { path: doc.path, title: doc.title, content: doc.content, modifiedAt: doc.modifiedAt }
+ 				return json(response, { headers: { 'Cache-Control': 'no-store' } })
+ 			}),
+ 
+diff --git a/packages/server/test/docs.test.ts b/packages/server/test/docs.test.ts
+index f7b258d..f3c08b7 100644
+--- a/packages/server/test/docs.test.ts
++++ b/packages/server/test/docs.test.ts
+@@ -1,4 +1,5 @@
+ import { beforeEach, describe, expect, test } from 'bun:test'
++import { utimes } from 'node:fs/promises'
+ import { join } from 'node:path'
+ import { config } from '../src/config'
+ import { createDoc, hashContent, readDoc, writeDoc } from '../src/docs'
+@@ -14,6 +15,12 @@ describe('documents', () => {
+ 		expect(doc.hash).toBe(hashContent('---\ntitle: Doc\n---\nhello'))
+ 	})
+ 
++	test('reports when the file was last changed on disk', async () => {
++		const date = new Date('2026-03-04T05:06:07Z')
++		await utimes(join(config.docsRoot, 'doc.md'), date, date)
++		expect((await readDoc('doc.md')).modifiedAt).toBe(date.getTime())
++	})
++
+ 	test('only markdown files can be read', async () => {
+ 		expect(readDoc('files/a.png')).rejects.toThrow('Only markdown')
+ 	})
+diff --git a/packages/shared/src/index.ts b/packages/shared/src/index.ts
+index 1204cee..54f5537 100644
+--- a/packages/shared/src/index.ts
++++ b/packages/shared/src/index.ts
+@@ -26,6 +26,8 @@ export type DocResponse = {
+ 	title: string
+ 	content: string
+ 	hash: string
++	/** When the file was last changed on disk, in milliseconds since 1970 */
++	modifiedAt: number
+ }
+ 
+ export type Me = {
+@@ -124,6 +126,8 @@ export type SharedDocResponse = {
+ 	path: string
+ 	title: string
+ 	content: string
++	/** When the file was last changed on disk, in milliseconds since 1970 */
++	modifiedAt: number
+ }
+ 
+ /** `<base>/s/<token>`, the URL that is put in QR codes. */
+diff --git a/packages/web/src/lib/components/AppSidebar.svelte b/packages/web/src/lib/components/AppSidebar.svelte
+index 7a0ff6f..57b5e2a 100644
+--- a/packages/web/src/lib/components/AppSidebar.svelte
++++ b/packages/web/src/lib/components/AppSidebar.svelte
+@@ -16,6 +16,7 @@
+ 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
+ 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+ 	import { live } from '#lib/live.svelte.js';
++	import { sidebarMemory } from '#lib/sidebar-memory.svelte.js';
+ 	import { dialogs, moveInTree, type DragData } from '#lib/tree-actions.svelte.js';
+ 	import DeleteDialog from './tree/DeleteDialog.svelte';
+ 	import EntryDialog from './tree/EntryDialog.svelte';
+@@ -48,7 +49,7 @@
+ 			Homedocs
+ 		</a>
+ 	</Sidebar.Header>
+-	<Sidebar.Content>
++	<Sidebar.Content {@attach sidebarMemory.keepScroll}>
+ 		<Sidebar.Group>
+ 			<div class="flex items-center gap-1 pr-1">
+ 				<Sidebar.GroupLabel class="flex-1">Pages</Sidebar.GroupLabel>
+diff --git a/packages/web/src/lib/components/doc/DocPage.svelte b/packages/web/src/lib/components/doc/DocPage.svelte
+index e2f2d09..14cd88e 100644
+--- a/packages/web/src/lib/components/doc/DocPage.svelte
++++ b/packages/web/src/lib/components/doc/DocPage.svelte
+@@ -27,6 +27,8 @@
+ 	import { dialogs, errorMessage } from '#lib/tree-actions.svelte.js';
+ 	import ConflictDialog from './ConflictDialog.svelte';
+ 	import MarkdownView from './MarkdownView.svelte';
++	import PageFooter from './PageFooter.svelte';
++	import PageNavigation from './PageNavigation.svelte';
+ 
+ 	let { path }: { path: string } = $props();
+ 
+@@ -104,7 +106,7 @@
+ 		try {
+ 			const result = await api.saveDoc({ path, content: draft, baseHash: doc.hash, force });
+ 			if (result.ok) {
+-				doc = { ...doc, content: draft, hash: result.hash };
++				doc = { ...doc, content: draft, hash: result.hash, modifiedAt: Date.now() };
+ 				conflict = null;
+ 				toast.success('Saved');
+ 			} else {
+@@ -263,6 +265,8 @@
+ 		<Editor bind:this={editor} bind:value={draft} bind:history docPath={path} />
+ 	{:else}
+ 		<MarkdownView content={doc.content} docPath={path} />
++		<PageNavigation tree={app.tree} {path} href={docHref} />
++		<PageFooter modifiedAt={doc.modifiedAt} />
+ 	{/if}
+ </main>
+ 
+diff --git a/packages/web/src/lib/components/doc/PageFooter.svelte b/packages/web/src/lib/components/doc/PageFooter.svelte
+new file mode 100644
+index 0000000..b517854
+--- /dev/null
++++ b/packages/web/src/lib/components/doc/PageFooter.svelte
+@@ -0,0 +1,11 @@
++<script lang="ts">
++	/** Shows when a page was last edited, in the reader's language and time zone. */
++	let { modifiedAt }: { modifiedAt: number } = $props();
++
++	const date = $derived(new Date(modifiedAt));
++	const text = $derived(date.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' }));
++</script>
++
++<footer class="text-muted-foreground mt-6 text-xs">
++	Last edited <time datetime={date.toISOString()} title={date.toLocaleString()}>{text}</time>
++</footer>
+diff --git a/packages/web/src/lib/components/doc/PageNavigation.svelte b/packages/web/src/lib/components/doc/PageNavigation.svelte
+new file mode 100644
+index 0000000..741a5b8
+--- /dev/null
++++ b/packages/web/src/lib/components/doc/PageNavigation.svelte
+@@ -0,0 +1,30 @@
++<script lang="ts">
++	import type { TreeNode } from '@homedocs/shared';
++	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
++	import ArrowRight from '@lucide/svelte/icons/arrow-right';
++	import ArrowUp from '@lucide/svelte/icons/arrow-up';
++	import { findNeighbours, type PageLink } from '#lib/paths.js';
++
++	/** Links to the previous and next page in navigation order and to the folder page above. */
++	let { tree, path, href }: { tree: TreeNode[]; path: string; href: (path: string) => string } = $props();
++
++	const neighbours = $derived(findNeighbours(tree, path));
++</script>
++
++{#snippet link(page: PageLink, label: string, Icon: typeof ArrowUp, className: string)}
++	<a
++		href={href(page.path)}
++		class={['hover:bg-accent flex min-w-0 flex-col gap-1 rounded-lg border px-4 py-3 text-sm', className]}
++	>
++		<span class="text-muted-foreground flex items-center gap-1 text-xs"><Icon class="size-3.5" /> {label}</span>
++		<span class="font-medium break-words">{page.title}</span>
++	</a>
++{/snippet}
++
++{#if neighbours.previous || neighbours.up || neighbours.next}
++	<nav aria-label="Page navigation" class="mt-12 grid gap-3 border-t pt-6 sm:grid-cols-3 print:hidden">
++		{#if neighbours.previous}{@render link(neighbours.previous, 'Previous', ArrowLeft, 'sm:col-start-1')}{/if}
++		{#if neighbours.up}{@render link(neighbours.up, 'Up', ArrowUp, 'sm:col-start-2')}{/if}
++		{#if neighbours.next}{@render link(neighbours.next, 'Next', ArrowRight, 'sm:col-start-3')}{/if}
++	</nav>
++{/if}
+diff --git a/packages/web/src/lib/components/share/ShareTreeItem.svelte b/packages/web/src/lib/components/share/ShareTreeItem.svelte
+index 96c3233..8a0ccd3 100644
+--- a/packages/web/src/lib/components/share/ShareTreeItem.svelte
++++ b/packages/web/src/lib/components/share/ShareTreeItem.svelte
+@@ -4,9 +4,11 @@
+ 	import FileText from '@lucide/svelte/icons/file-text';
+ 	import Folder from '@lucide/svelte/icons/folder';
+ 	import FolderOpen from '@lucide/svelte/icons/folder-open';
++	import { untrack } from 'svelte';
+ 	import * as Collapsible from '#lib/components/ui/collapsible/index.js';
+ 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+ 	import { sharedDocHref } from '#lib/paths.js';
++	import { sidebarMemory } from '#lib/sidebar-memory.svelte.js';
+ 	import Self from './ShareTreeItem.svelte';
+ 
+ 	/** Read-only navigation entry of a shared folder. */
+@@ -17,10 +19,13 @@
+ 	// on phones the navigation is an overlay, close it once a page was picked
+ 	const close = () => sidebar.setOpenMobile(false);
+ 
+-	let open = $state(false);
++	let open = $state(untrack(() => sidebarMemory.openFolders.get(node.path)) ?? false);
+ 	$effect(() => {
+ 		if (node.type === 'folder' && current.startsWith(`${node.path}/`)) open = true;
+ 	});
++	$effect(() => {
++		if (node.type === 'folder') sidebarMemory.openFolders.set(node.path, open);
++	});
+ </script>
+ 
+ {#snippet label()}
+diff --git a/packages/web/src/lib/components/tree/TreeItem.svelte b/packages/web/src/lib/components/tree/TreeItem.svelte
+index 69fa644..dd4c8ff 100644
+--- a/packages/web/src/lib/components/tree/TreeItem.svelte
++++ b/packages/web/src/lib/components/tree/TreeItem.svelte
+@@ -17,6 +17,7 @@
+ 	import Folder from '@lucide/svelte/icons/folder';
+ 	import FolderOpen from '@lucide/svelte/icons/folder-open';
+ 	import Lock from '@lucide/svelte/icons/lock';
++	import { untrack } from 'svelte';
+ 	import { app } from '#lib/app.svelte.js';
+ 	import * as Collapsible from '#lib/components/ui/collapsible/index.js';
+ 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
+@@ -24,6 +25,7 @@
+ 	import * as Tooltip from '#lib/components/ui/tooltip/index.js';
+ 	import { live } from '#lib/live.svelte.js';
+ 	import { docHref } from '#lib/paths.js';
++	import { sidebarMemory } from '#lib/sidebar-memory.svelte.js';
+ 	import { dialogs, type DragData } from '#lib/tree-actions.svelte.js';
+ 	import Self from './TreeItem.svelte';
+ 
+@@ -42,10 +44,13 @@
+ 	/** A folder page without sub pages is shown like a file, except in sidebar edit mode (to add pages). */
+ 	const expandable = $derived(node.type === 'folder' && (node.children.length > 0 || !node.index || app.treeEditMode));
+ 
+-	let open = $state(false);
++	let open = $state(untrack(() => sidebarMemory.openFolders.get(node.path)) ?? false);
+ 	$effect(() => {
+ 		if (containsCurrent) open = true;
+ 	});
++	$effect(() => {
++		if (node.type === 'folder') sidebarMemory.openFolders.set(node.path, open);
++	});
+ 
+ 	const dragData = (): DragData => ({ type: 'tree-node', path: node.path, name: node.name, parent });
+ 
+diff --git a/packages/web/src/lib/markdown.ts b/packages/web/src/lib/markdown.ts
+index e626f61..e5ece77 100644
+--- a/packages/web/src/lib/markdown.ts
++++ b/packages/web/src/lib/markdown.ts
+@@ -79,6 +79,12 @@ const rehypeHomedocsLinks = ({ docPath, isDoc, shareToken }: LinkOptions) => {
+ 						node.properties = {};
+ 						return;
+ 					}
++					if (!doc && href.startsWith('/') && looksLikeDoc(resolved) && !/\.md$/i.test(resolved)) {
++						// a page of Home Assistant itself, e.g. /config/devices/dashboard
++						node.properties.target = '_blank';
++						node.properties.rel = ['noopener'];
++						return;
++					}
+ 					if (doc) {
+ 						node.properties.href = toDocHref(doc);
+ 						if (suffix.startsWith('#')) node.properties.dataAnchor = safeDecode(suffix.slice(1));
+diff --git a/packages/web/src/lib/paths.ts b/packages/web/src/lib/paths.ts
+index 12aa449..6bf1cef 100644
+--- a/packages/web/src/lib/paths.ts
++++ b/packages/web/src/lib/paths.ts
+@@ -49,4 +49,34 @@ export const findTrail = (nodes: TreeNode[], path: string): TreeNode[] | null =>
+ 	return null;
+ };
+ 
++export type PageLink = { path: string; title: string };
++
++/** Every page in the order the navigation shows them; a folder's own page comes before its children. */
++const flattenPages = (nodes: TreeNode[]): PageLink[] =>
++	nodes.flatMap((node) =>
++		node.type === 'file'
++			? [{ path: node.path, title: node.title }]
++			: [
++					...(node.index ? [{ path: node.index, title: node.title }] : []),
++					...flattenPages(node.children)
++				]
++	);
++
++/** The pages before and after `path`, and the closest folder page above it. */
++export const findNeighbours = (nodes: TreeNode[], path: string) => {
++	const pages = flattenPages(nodes);
++	const index = pages.findIndex((page) => page.path === path);
++	const parent = findTrail(nodes, path)
++		?.slice(0, -1)
++		.findLast((node) => node.type === 'folder' && node.index);
++	return {
++		previous: index > 0 ? pages[index - 1] : undefined,
++		next: index === -1 ? undefined : pages[index + 1],
++		up:
++			parent?.type === 'folder' && parent.index
++				? { path: parent.index, title: parent.title }
++				: undefined
++	};
++};
++
+ export const docFolder = (docPath: string) => dirname(docPath);
+diff --git a/packages/web/src/lib/sidebar-memory.svelte.ts b/packages/web/src/lib/sidebar-memory.svelte.ts
+new file mode 100644
+index 0000000..46b8241
+--- /dev/null
++++ b/packages/web/src/lib/sidebar-memory.svelte.ts
+@@ -0,0 +1,26 @@
++import { SvelteMap } from 'svelte/reactivity';
++
++/**
++ * On phones the navigation is an overlay that is destroyed whenever it closes. What the reader
++ * opened and how far they scrolled is kept here, so it looks the same the next time.
++ */
++class SidebarMemory {
++	scrollTop = 0;
++	/** Folders the reader opened or closed, by path */
++	openFolders = new SvelteMap<string, boolean>();
++
++	/** Attachment for the scrolling element: restores the position and keeps track of it. */
++	keepScroll = (element: HTMLElement) => {
++		const saved = this.scrollTop;
++		// the folders' contents are laid out after this element was mounted
++		const frame = requestAnimationFrame(() => (element.scrollTop = saved));
++		const onscroll = () => (this.scrollTop = element.scrollTop);
++		element.addEventListener('scroll', onscroll, { passive: true });
++		return () => {
++			cancelAnimationFrame(frame);
++			element.removeEventListener('scroll', onscroll);
++		};
++	};
++}
++
++export const sidebarMemory = new SidebarMemory();
+diff --git a/packages/web/src/routes/print/[...path]/+page.svelte b/packages/web/src/routes/print/[...path]/+page.svelte
+index 44e0fd0..dde3615 100644
+--- a/packages/web/src/routes/print/[...path]/+page.svelte
++++ b/packages/web/src/routes/print/[...path]/+page.svelte
+@@ -6,6 +6,7 @@
+ 	import { api } from '#lib/api.js';
+ 	import { app } from '#lib/app.svelte.js';
+ 	import MarkdownView from '#lib/components/doc/MarkdownView.svelte';
++	import PageFooter from '#lib/components/doc/PageFooter.svelte';
+ 	import { Button } from '#lib/components/ui/button/index.js';
+ 	import { findTrail } from '#lib/paths.js';
+ 	import { errorMessage } from '#lib/tree-actions.svelte.js';
+@@ -88,6 +89,7 @@
+ 					</div>
+ 				{/if}
+ 				<MarkdownView content={section.doc.content} docPath={section.doc.path} />
++				<PageFooter modifiedAt={section.doc.modifiedAt} />
+ 			</section>
+ 		{/each}
+ 	{/if}
+diff --git a/packages/web/src/routes/s/[token]/[...path]/+page.svelte b/packages/web/src/routes/s/[token]/[...path]/+page.svelte
+index e62a06b..251a762 100644
+--- a/packages/web/src/routes/s/[token]/[...path]/+page.svelte
++++ b/packages/web/src/routes/s/[token]/[...path]/+page.svelte
+@@ -6,12 +6,15 @@
+ 	import logo from '#lib/assets/favicon.svg';
+ 	import ModeToggle from '#lib/components/ModeToggle.svelte';
+ 	import MarkdownView from '#lib/components/doc/MarkdownView.svelte';
++	import PageFooter from '#lib/components/doc/PageFooter.svelte';
++	import PageNavigation from '#lib/components/doc/PageNavigation.svelte';
+ 	import ShareTreeItem from '#lib/components/share/ShareTreeItem.svelte';
+ 	import { Button } from '#lib/components/ui/button/index.js';
+ 	import { Separator } from '#lib/components/ui/separator/index.js';
+ 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
+ 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
+ 	import { collectDocPaths, sharedDocHref } from '#lib/paths.js';
++	import { sidebarMemory } from '#lib/sidebar-memory.svelte.js';
+ 	import { errorMessage } from '#lib/tree-actions.svelte.js';
+ 	import type { PageProps } from './$types';
+ 
+@@ -96,6 +99,14 @@
+ 				shareToken={params.token}
+ 				isDoc={(path) => docs.has(path)}
+ 			/>
++			{#if info?.folder}
++				<PageNavigation
++					tree={[info.folder]}
++					path={doc.path}
++					href={(path) => sharedDocHref(params.token, path)}
++				/>
++			{/if}
++			<PageFooter modifiedAt={doc.modifiedAt} />
+ 		{/if}
+ 	</main>
+ {/snippet}
+@@ -113,7 +124,7 @@
+ 					<span class="truncate">{folder.title}</span>
+ 				</a>
+ 			</Sidebar.Header>
+-			<Sidebar.Content>
++			<Sidebar.Content {@attach sidebarMemory.keepScroll}>
+ 				<Sidebar.Group>
+ 					<Sidebar.GroupContent>
+ 						<Sidebar.Menu>
